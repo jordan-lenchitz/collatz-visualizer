@@ -1013,3 +1013,96 @@
 .app-container.light .slider-scale-labels {
   color: rgba(0, 0, 0, 0.5);
 }
+
+/* 3D Experimental Mode Styles */
+.badge-3d {
+  font-style: normal;
+  font-size: 0.48em;
+  font-weight: 600;
+  letter-spacing: 1.5px;
+  vertical-align: super;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 255, 170, 0.45);
+  background: rgba(0, 255, 170, 0.12);
+  color: var(--primary-glow);
+  -webkit-text-fill-color: var(--primary-glow);
+}
+
+.app-container.light .badge-3d {
+  border-color: rgba(0, 100, 200, 0.35);
+  background: rgba(0, 100, 200, 0.08);
+  color: #0064c8;
+  -webkit-text-fill-color: #0064c8;
+}
+
+.webgl-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.webgl-host:active {
+  cursor: grabbing;
+}
+
+.labels-canvas-3d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.orbit-hint-3d {
+  position: absolute;
+  bottom: 132px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  pointer-events: none;
+  font-size: 0.76rem;
+  letter-spacing: 0.6px;
+  color: rgba(255, 255, 255, 0.45);
+  background: rgba(10, 15, 30, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 4px 12px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  white-space: nowrap;
+  animation: fadeIn 0.8s ease-out;
+}
+
+.app-container.light .orbit-hint-3d {
+  color: rgba(0, 0, 0, 0.5);
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(0, 0, 0, 0.12);
+}
+
+.loading-3d {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.95rem;
+  letter-spacing: 1px;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.app-container.light .loading-3d {
+  color: rgba(0, 0, 0, 0.55);
+}
+
+@media (max-width: 768px) {
+  .orbit-hint-3d {
+    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
+    font-size: 0.68rem;
+    padding: 3px 10px;
+  }
+}

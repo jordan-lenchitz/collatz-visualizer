@@ -1,7 +1,17 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import confetti from 'canvas-confetti';
 import './App.css';
-import CollatzTree, { type CollatzTreeRef, type ColorScheme } from './CollatzTree';
+import CollatzTree from './CollatzTree';
+import { calculateSequence, type CollatzTreeRef } from './collatzGraph';
+import type { TreeShape3D } from './layouts3D';
+import type { ColorScheme } from './themes';
+
+const CollatzTree3D = lazy(() => import('./CollatzTree3D'));
+
+function is3DPath(): boolean {
+  if (typeof window === 'undefined') return false;
+  return /^\/3d\/?$/i.test(window.location.pathname);
+}
 
 const PRESET_SEEDS = [
   { label: '27', value: 27 },
@@ -14,17 +24,6 @@ const PRESET_SEEDS = [
 const INTERESTING_RANDOMS = [
   15, 27, 31, 41, 47, 54, 71, 97, 108, 127, 231, 313, 703, 871, 1023, 2047, 6171
 ];
-
-function calculateSequence(num: number): number[] {
-  const seq: number[] = [];
-  let curr = num;
-  while (curr > 1) {
-    seq.push(curr);
-    curr = curr % 2 === 0 ? curr / 2 : curr * 3 + 1;
-  }
-  seq.push(1);
-  return seq;
-}
 
 function pickRandomSeed(exclude: number): number {
   const available = INTERESTING_RANDOMS.filter(n => n !== exclude);
@@ -155,6 +154,9 @@ const SequenceAnalysisPanel = memo(function SequenceAnalysisPanel({
 });
 
 function App() {
+  const [is3DMode, setIs3DMode] = useState<boolean>(is3DPath);
+  const [shape3D, setShape3D] = useState<TreeShape3D>('canopy');
+  const [showLabels3D, setShowLabels3D] = useState<boolean>(true);
   const [seed, setSeed] = useState<string>('27');
   const [treeState, setTreeState] = useState<'IDLE' | 'BUILDING' | 'BUILT'>('IDLE');
   const [isExploreMode, setIsExploreMode] = useState(false);
@@ -177,6 +179,21 @@ function App() {
   const treeRef = useRef<CollatzTreeRef>(null);
   const paletteRef = useRef(palette);
   const isSequenceModeRef = useRef(isSequenceMode);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setIs3DMode(is3DPath());
+      setTreeState('IDLE');
+      setIsExploreMode(false);
+      setHoveredNodeId(null);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    document.title = is3DMode ? 'Collatz Visualizer 3D' : 'Collatz Visualizer';
+  }, [is3DMode]);
 
   useEffect(() => {
     paletteRef.current = palette;
@@ -277,20 +294,25 @@ function App() {
   };
 
   const handleSaveImage = () => {
-    const svgUrl = treeRef.current?.exportImage();
-    if (svgUrl) {
+    const imageUrl = treeRef.current?.exportImage();
+    if (imageUrl) {
       const a = document.createElement('a');
-      a.href = svgUrl;
-      a.download = `collatz-tree-${seed}.svg`;
+      a.href = imageUrl;
+      a.download = is3DMode ? `collatz-tree-3d-${seed}.png` : `collatz-tree-${seed}.svg`;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(svgUrl), 1000);
+      if (imageUrl.startsWith('blob:')) {
+        setTimeout(() => URL.revokeObjectURL(imageUrl), 1000);
+      }
     }
   };
 
   return (
     <div className={`app-container ${palette}`} role="main" aria-label="Collatz Visualizer Application">
       <div className="title-overlay" aria-hidden="true">
-        <h1><span>collatz</span> visualizer</h1>
+        <h1>
+          <span>collatz</span> visualizer
+          {is3DMode && <em className="badge-3d">3d</em>}
+        </h1>
         <div className="subtitle">
           <span className="rule-text">if even divide by two</span><br/>
           <span className="rule-text">if odd multiply by three and add one</span><br/>
@@ -308,20 +330,41 @@ function App() {
         {treeState === 'IDLE' && 'Ready. Enter a seed number to begin.'}
       </div>
 
-      <CollatzTree 
-        ref={treeRef} 
-        speed={speed} 
-        isPaused={isPaused} 
-        palette={palette} 
-        colorScheme={colorScheme}
-        edgeStyle={edgeStyle}
-        density={density}
-        hoveredNodeId={isSequenceMode ? hoveredNodeId : undefined}
-        onHoverNode={handleHoverNodeFromTree}
-        onSelectNode={handleSelectNode}
-        onRequestSeed={setPendingSeed}
-        onPathComplete={handlePathComplete}
-      />
+      {is3DMode ? (
+        <Suspense fallback={<div className="loading-3d">loading 3d scene...</div>}>
+          <CollatzTree3D
+            ref={treeRef}
+            speed={speed}
+            isPaused={isPaused}
+            palette={palette}
+            colorScheme={colorScheme}
+            edgeStyle={edgeStyle}
+            density={density}
+            shape3D={shape3D}
+            showLabels={showLabels3D}
+            hoveredNodeId={isSequenceMode ? hoveredNodeId : undefined}
+            onHoverNode={handleHoverNodeFromTree}
+            onSelectNode={handleSelectNode}
+            onRequestSeed={setPendingSeed}
+            onPathComplete={handlePathComplete}
+          />
+        </Suspense>
+      ) : (
+        <CollatzTree 
+          ref={treeRef} 
+          speed={speed} 
+          isPaused={isPaused} 
+          palette={palette} 
+          colorScheme={colorScheme}
+          edgeStyle={edgeStyle}
+          density={density}
+          hoveredNodeId={isSequenceMode ? hoveredNodeId : undefined}
+          onHoverNode={handleHoverNodeFromTree}
+          onSelectNode={handleSelectNode}
+          onRequestSeed={setPendingSeed}
+          onPathComplete={handlePathComplete}
+        />
+      )}
 
       {/* Floating Canvas Navigation HUD */}
       <div className="canvas-hud" role="toolbar" aria-label="Canvas Navigation">
@@ -455,10 +498,6 @@ function App() {
               }}>
                 {isSequenceMode ? 'hide sequence analysis' : 'show sequence analysis'}
               </button>
-
-              <button onClick={() => setIsPaused(!isPaused)}>
-                {isPaused ? 'resume animation' : 'pause animation'}
-              </button>
               
               <div className="slider-container">
                 <div className="slider-header">
@@ -480,6 +519,22 @@ function App() {
                 </div>
               </div>
 
+              {is3DMode && (
+                <div className="slider-container">
+                  <label htmlFor="shape-3d-select">3d tree shape</label>
+                  <select
+                    id="shape-3d-select"
+                    className="lowcase-select"
+                    value={shape3D}
+                    onChange={e => setShape3D(e.target.value as TreeShape3D)}
+                    aria-label="3D tree layout shape selection"
+                  >
+                    <option value="canopy">canopy tree</option>
+                    <option value="coral">3d coral</option>
+                  </select>
+                </div>
+              )}
+
               <div className="slider-container">
                 <label htmlFor="edge-select">branch drawing style</label>
                 <select 
@@ -493,6 +548,12 @@ function App() {
                   <option value="straight">straight lines</option>
                 </select>
               </div>
+
+              {is3DMode && (
+                <button onClick={() => setShowLabels3D(prev => !prev)}>
+                  {showLabels3D ? 'hide main path labels' : 'show main path labels'}
+                </button>
+              )}
 
               <div className="slider-container">
                 <label htmlFor="color-scheme-select">tree color scheme</label>
@@ -523,7 +584,7 @@ function App() {
               </button>
 
               <button onClick={handleSaveImage}>
-                export tree svg
+                {is3DMode ? 'export tree png' : 'export tree svg'}
               </button>
             </div>
 
