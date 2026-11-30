@@ -535,19 +535,21 @@ function App() {
                 </div>
               )}
 
-              <div className="slider-container">
-                <label htmlFor="edge-select">branch drawing style</label>
-                <select 
-                  id="edge-select"
-                  className="lowcase-select" 
-                  value={edgeStyle} 
-                  onChange={e => setEdgeStyle(e.target.value as 'curved' | 'straight')}
-                  aria-label="Branch edge drawing style selection"
-                >
-                  <option value="curved">curved lines</option>
-                  <option value="straight">straight lines</option>
-                </select>
-              </div>
+              {!is3DMode && (
+                <div className="slider-container">
+                  <label htmlFor="edge-select">branch drawing style</label>
+                  <select 
+                    id="edge-select"
+                    className="lowcase-select" 
+                    value={edgeStyle} 
+                    onChange={e => setEdgeStyle(e.target.value as 'curved' | 'straight')}
+                    aria-label="Branch edge drawing style selection"
+                  >
+                    <option value="curved">curved lines</option>
+                    <option value="straight">straight lines</option>
+                  </select>
+                </div>
+              )}
 
               {is3DMode && (
                 <button onClick={() => setShowLabels3D(prev => !prev)}>

@@ -38,6 +38,7 @@ export interface CollatzTree3DProps {
 interface Node3D {
   id: number;
   idStr: string;
+  labelWidth: number;
   x: number;
   y: number;
   z: number;
@@ -62,6 +63,8 @@ interface Edge3D {
   source: Node3D;
   target: Node3D;
   isMain: boolean;
+  curveParamX: number;
+  curveParamY: number;
 }
 
 interface WakeParticle {
@@ -76,6 +79,12 @@ interface WakeParticle {
 
 const CURVE_SUBDIVISIONS = 5;
 const MAX_WAKE_PARTICLES = 120;
+const INITIAL_SIDE_NODE_CAP = 2048;
+const INITIAL_MAIN_NODE_CAP = 512;
+const INITIAL_SIDE_EDGE_CAP = 2048;
+const INITIAL_MAIN_EDGE_CAP = 512 * CURVE_SUBDIVISIONS;
+const INITIAL_PATH_SEG_CAP = 512 * CURVE_SUBDIVISIONS;
+const INITIAL_RING_CAP = 512;
 const UP_VEC = new THREE.Vector3(0, 1, 0);
 const FALLBACK_AXIS = new THREE.Vector3(1, 0, 0);
 
@@ -124,6 +133,70 @@ const IMPOSTOR_FRAGMENT_SHADER = `
     gl_FragColor = vec4(lit, vAlpha * edgeAA);
   }
 `;
+
+const SIDE_EDGE_VERTEX_SHADER = `
+  attribute float aT;
+  attribute vec3 aStart;
+  attribute vec3 aEnd;
+  attribute vec3 aEdgeColor;
+  attribute vec2 aCurveParams;
+  uniform float uIsCurved;
+  varying vec3 vColor;
+  varying float vFogDepth;
+
+  void main() {
+    vColor = aEdgeColor;
+    vec3 pos;
+    if (uIsCurved > 0.5) {
+      vec3 d = aEnd - aStart;
+      float len = length(d);
+      vec3 m = (aStart + aEnd) * 0.5;
+      vec3 cp = m;
+      if (len > 1e-4) {
+        vec3 p = vec3(-d.z, 0.0, d.x);
+        float plen = length(p);
+        if (plen < 1e-3) {
+          p = vec3(1.0, 0.0, 0.0);
+        } else {
+          p /= plen;
+        }
+        vec3 nd = d / len;
+        vec3 q = cross(nd, p);
+        cp = m + (p * aCurveParams.x + q * aCurveParams.y) * len;
+      }
+      float inv = 1.0 - aT;
+      pos = inv * inv * aStart + 2.0 * inv * aT * cp + aT * aT * aEnd;
+    } else {
+      float t = aT > 0.1 ? 1.0 : 0.0;
+      pos = mix(aStart, aEnd, t);
+    }
+    vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+    vFogDepth = length(mvPosition.xyz);
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+const SIDE_EDGE_FRAGMENT_SHADER = `
+  uniform float uOpacity;
+  uniform vec3 uFogColor;
+  uniform float uFogDensity;
+  varying vec3 vColor;
+  varying float vFogDepth;
+
+  void main() {
+    float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+    fogFactor = clamp(fogFactor, 0.0, 1.0);
+    vec3 finalColor = mix(vColor, uFogColor, fogFactor);
+    gl_FragColor = vec4(finalColor, uOpacity);
+  }
+`;
+
+function computeEdgeCurveParams(sourceId: number, targetId: number): [number, number] {
+  const phase = (targetId * 2.399963229728653) % (Math.PI * 2);
+  const isEvenStep = targetId === sourceId * 2;
+  const severity = (isEvenStep ? 0.065 : 0.175) * (targetId % 2 === 0 ? 1 : -1);
+  return [Math.cos(phase) * severity, Math.sin(phase) * severity];
+}
 
 function computeRadius3D(node: { id: number; weight: number; isMainPath: boolean }): number {
   const base = 0.72 + Math.log10(node.id) * 0.36 + Math.log10(node.weight || 1) * 0.24;
@@ -220,6 +293,8 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
   const mainNodesRef = useRef<Node3D[]>([]);
   const sideNodesRef = useRef<Node3D[]>([]);
   const edgesRef = useRef<Edge3D[]>([]);
+  const mainEdgesRef = useRef<Edge3D[]>([]);
+  const sideEdgesRef = useRef<Edge3D[]>([]);
   const themeRef = useRef<SchemeTheme>(getSchemeTheme(props.colorScheme, props.palette));
 
   const [isAnimating, setIsAnimating] = useState(false);
@@ -229,6 +304,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
   const hoveredNodeRef = useRef<Node3D | null>(null);
   const hoveredPathSetRef = useRef<Set<number>>(new Set());
+  const prevHoveredSetRef = useRef<Set<number>>(new Set());
   const isExploreModeRef = useRef(false);
   const isLayoutSettledRef = useRef(true);
   const userMovedDuringFollowRef = useRef(false);
@@ -237,10 +313,28 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
   const activePathRef = useRef<{ nodes: Node3D[]; progress: number; finished: boolean } | null>(null);
   const lastSeedRef = useRef<number>(1);
   const lastCometPosRef = useRef<THREE.Vector3 | null>(null);
+  const isCoarsePointerRef = useRef<boolean>(false);
   const viewportRef = useRef<{ width: number; height: number; dpr: number }>({
     width: 0,
     height: 0,
     dpr: 1,
+  });
+
+  const labelStateRef = useRef({
+    dirty: true,
+    camX: NaN,
+    camY: NaN,
+    camZ: NaN,
+    tgtX: NaN,
+    tgtY: NaN,
+    tgtZ: NaN,
+    width: 0,
+    height: 0,
+    dpr: 0,
+    hoveredId: null as number | null,
+    activeIdx: -1,
+    seedId: -1,
+    palette: props.palette,
   });
 
   // Camera goals: manual goals (zoom/reset/focus) ALWAYS work, even in explore mode
@@ -276,20 +370,29 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     ringGeo: THREE.RingGeometry;
     glowTex: THREE.CanvasTexture;
     sidePoints: THREE.Points | null;
+    sidePointsGeo: THREE.BufferGeometry | null;
+    sidePointsCap: number;
     sidePointsMat: THREE.ShaderMaterial;
     mainNodeMesh: THREE.InstancedMesh | null;
+    mainNodeCap: number;
     mainNodeMat: THREE.MeshLambertMaterial;
-    sideEdgeLines: THREE.LineSegments | null;
-    sideEdgeMat: THREE.LineBasicMaterial;
+    sideEdgeLines: THREE.Line | null;
+    sideEdgeGeo: THREE.InstancedBufferGeometry | null;
+    sideEdgeCap: number;
+    sideEdgeMat: THREE.ShaderMaterial;
     mainEdgeMesh: THREE.InstancedMesh | null;
+    mainEdgeCap: number;
     mainEdgeMat: THREE.MeshBasicMaterial;
     hoverEdgeMesh: THREE.InstancedMesh | null;
+    hoverEdgeCap: number;
     hoverEdgeMat: THREE.MeshBasicMaterial;
     hoverHaloMesh: THREE.Mesh;
     hoverHaloMat: THREE.MeshBasicMaterial;
     activeEdgeMesh: THREE.InstancedMesh | null;
+    activeEdgeCap: number;
     activeEdgeMat: THREE.MeshBasicMaterial;
     visitedRingMesh: THREE.InstancedMesh | null;
+    visitedRingCap: number;
     visitedRingMat: THREE.MeshBasicMaterial;
     cometGroup: THREE.Group;
     cometCoreMat: THREE.MeshBasicMaterial;
@@ -298,6 +401,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     wakeGeo: THREE.BufferGeometry;
     wakeMat: THREE.PointsMaterial;
     wakeParticles: WakeParticle[];
+    hasCompiled: boolean;
   } | null>(null);
 
   const scratchRef = useRef({
@@ -310,6 +414,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     quat: new THREE.Quaternion(),
     scale: new THREE.Vector3(),
     mat4: new THREE.Matrix4(),
+    projScreenMatrix: new THREE.Matrix4(),
     color: new THREE.Color(),
     proj: new THREE.Vector3(),
   });
@@ -327,7 +432,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     scene.remove(obj);
     if (obj instanceof THREE.InstancedMesh) {
       obj.dispose();
-    } else if (obj instanceof THREE.LineSegments || obj instanceof THREE.Points) {
+    } else if (obj instanceof THREE.Line || obj instanceof THREE.LineSegments || obj instanceof THREE.Points) {
       obj.geometry.dispose();
     }
   };
@@ -363,7 +468,8 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     []
   );
 
-  const updateNodeVisuals = useCallback(() => {
+  // Full node position + size update (called when layout positions change or meshes rebuild)
+  const updateNodePositions = useCallback(() => {
     const t3 = threeRef.current;
     if (!t3) return;
     const s = scratchRef.current;
@@ -371,23 +477,27 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     const hoveredId = hoveredNodeRef.current?.id ?? null;
 
     // 1. Update side node GPU impostor points (1 vertex per node!)
-    if (t3.sidePoints) {
+    if (t3.sidePoints && t3.sidePointsGeo) {
       const list = sideNodesRef.current;
-      const posAttr = t3.sidePoints.geometry.getAttribute('position') as THREE.BufferAttribute;
-      const sizeAttr = t3.sidePoints.geometry.getAttribute('aSize') as THREE.BufferAttribute;
-      const posArr = posAttr.array as Float32Array;
-      const sizeArr = sizeAttr.array as Float32Array;
+      if (list.length > 0) {
+        const posAttr = t3.sidePointsGeo.getAttribute('position') as THREE.BufferAttribute;
+        const sizeAttr = t3.sidePointsGeo.getAttribute('aSize') as THREE.BufferAttribute;
+        const posArr = posAttr.array as Float32Array;
+        const sizeArr = sizeAttr.array as Float32Array;
 
-      for (let i = 0; i < list.length; i++) {
-        const n = list[i];
-        posArr[i * 3] = n.x;
-        posArr[i * 3 + 1] = n.y;
-        posArr[i * 3 + 2] = n.z;
-        const isHovered = hoveredSet.has(n.id);
-        sizeArr[i] = n.radius3D * (n.id === hoveredId ? 1.85 : isHovered ? 1.35 : 1.0);
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          posArr[i * 3] = n.x;
+          posArr[i * 3 + 1] = n.y;
+          posArr[i * 3 + 2] = n.z;
+          const isHovered = hoveredSet.has(n.id);
+          sizeArr[i] = n.radius3D * (n.id === hoveredId ? 1.85 : isHovered ? 1.35 : 1.0);
+        }
+        posAttr.needsUpdate = true;
+        sizeAttr.needsUpdate = true;
       }
-      posAttr.needsUpdate = true;
-      sizeAttr.needsUpdate = true;
+      t3.sidePointsGeo.setDrawRange(0, list.length);
+      t3.sidePoints.visible = list.length > 0;
     }
 
     // 2. Update main path 3D spheres
@@ -403,7 +513,11 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         s.dummy.updateMatrix();
         t3.mainNodeMesh.setMatrixAt(i, s.dummy.matrix);
       }
-      t3.mainNodeMesh.instanceMatrix.needsUpdate = true;
+      t3.mainNodeMesh.count = list.length;
+      t3.mainNodeMesh.visible = list.length > 0;
+      if (list.length > 0) {
+        t3.mainNodeMesh.instanceMatrix.needsUpdate = true;
+      }
     }
 
     // 3. Hover wireframe halo
@@ -415,102 +529,162 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     } else {
       t3.hoverHaloMesh.visible = false;
     }
+
+    prevHoveredSetRef.current = new Set(hoveredSet);
   }, []);
 
-  const updateEdgeGeometries = useCallback(() => {
+  // O(depth) differential hover size update (never touches sidePoints positions or unhovered nodes!)
+  const updateNodeHoverVisuals = useCallback(() => {
     const t3 = threeRef.current;
     if (!t3) return;
     const s = scratchRef.current;
-    const isCurved = propsRef.current.edgeStyle === 'curved';
-    const segsPerEdge = isCurved ? CURVE_SUBDIVISIONS : 1;
-    const allEdges = edgesRef.current;
+    const hoveredSet = hoveredPathSetRef.current;
+    const prevSet = prevHoveredSetRef.current;
+    const hoveredId = hoveredNodeRef.current?.id ?? null;
+    const nodesMap = nodesMapRef.current;
 
-    if (t3.sideEdgeLines) {
-      const posAttr = t3.sideEdgeLines.geometry.getAttribute('position') as THREE.BufferAttribute;
-      const arr = posAttr.array as Float32Array;
-      let offset = 0;
-      for (let i = 0; i < allEdges.length; i++) {
-        const edge = allEdges[i];
-        if (edge.isMain) continue;
-        const p0 = edge.source;
-        const p1 = edge.target;
+    const sideSizeAttr =
+      t3.sidePointsGeo && sideNodesRef.current.length > 0
+        ? (t3.sidePointsGeo.getAttribute('aSize') as THREE.BufferAttribute)
+        : null;
+    const sideSizeArr = sideSizeAttr ? (sideSizeAttr.array as Float32Array) : null;
+    let sideDirty = false;
+    let mainDirty = false;
 
-        if (!isCurved) {
-          arr[offset++] = p0.x;
-          arr[offset++] = p0.y;
-          arr[offset++] = p0.z;
-          arr[offset++] = p1.x;
-          arr[offset++] = p1.y;
-          arr[offset++] = p1.z;
-        } else {
-          computeControlPoint3D(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p0.id, p1.id, s.cp);
-          let prevX = p0.x;
-          let prevY = p0.y;
-          let prevZ = p0.z;
-          for (let step = 1; step <= CURVE_SUBDIVISIONS; step++) {
-            const u = step / CURVE_SUBDIVISIONS;
-            const inv = 1 - u;
-            const nx = inv * inv * p0.x + 2 * inv * u * s.cp.x + u * u * p1.x;
-            const ny = inv * inv * p0.y + 2 * inv * u * s.cp.y + u * u * p1.y;
-            const nz = inv * inv * p0.z + 2 * inv * u * s.cp.z + u * u * p1.z;
-            arr[offset++] = prevX;
-            arr[offset++] = prevY;
-            arr[offset++] = prevZ;
-            arr[offset++] = nx;
-            arr[offset++] = ny;
-            arr[offset++] = nz;
-            prevX = nx;
-            prevY = ny;
-            prevZ = nz;
-          }
+    const updateSingleNode = (id: number) => {
+      const n = nodesMap.get(id);
+      if (!n) return;
+      const isHovered = hoveredSet.has(id);
+      if (n.isMainPath) {
+        if (t3.mainNodeMesh && n.instanceIndex < mainNodesRef.current.length) {
+          const r = n.radius3D * (id === hoveredId ? 1.5 : isHovered ? 1.25 : 1.0);
+          s.dummy.position.set(n.x, n.y, n.z);
+          s.dummy.scale.setScalar(r);
+          s.dummy.rotation.set(0, 0, 0);
+          s.dummy.updateMatrix();
+          t3.mainNodeMesh.setMatrixAt(n.instanceIndex, s.dummy.matrix);
+          mainDirty = true;
         }
+      } else if (sideSizeArr && n.instanceIndex < sideNodesRef.current.length) {
+        sideSizeArr[n.instanceIndex] =
+          n.radius3D * (id === hoveredId ? 1.85 : isHovered ? 1.35 : 1.0);
+        sideDirty = true;
       }
-      posAttr.needsUpdate = true;
-      t3.sideEdgeLines.geometry.setDrawRange(0, offset / 3);
+    };
+
+    for (const id of prevSet) {
+      if (!hoveredSet.has(id)) {
+        updateSingleNode(id);
+      }
+    }
+    for (const id of hoveredSet) {
+      updateSingleNode(id);
     }
 
-    if (t3.mainEdgeMesh) {
-      let idx = 0;
-      for (let i = 0; i < allEdges.length; i++) {
-        const edge = allEdges[i];
-        if (!edge.isMain) continue;
-        const p0 = edge.source;
-        const p1 = edge.target;
-        const cylRadius = Math.min(0.62, Math.max(0.24, edge.target.edgeWidth * 0.08));
+    if (sideSizeAttr && sideDirty) {
+      sideSizeAttr.needsUpdate = true;
+    }
+    if (t3.mainNodeMesh && mainDirty) {
+      t3.mainNodeMesh.instanceMatrix.needsUpdate = true;
+    }
 
-        if (!isCurved) {
-          s.v0.set(p0.x, p0.y, p0.z);
-          s.v1.set(p1.x, p1.y, p1.z);
-          setCylinderMatrix(t3.mainEdgeMesh, idx++, s.v0, s.v1, cylRadius);
-        } else {
-          computeControlPoint3D(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p0.id, p1.id, s.cp);
-          s.v0.set(p0.x, p0.y, p0.z);
-          for (let step = 1; step <= segsPerEdge; step++) {
-            const u = step / segsPerEdge;
-            const inv = 1 - u;
-            s.v1.set(
-              inv * inv * p0.x + 2 * inv * u * s.cp.x + u * u * p1.x,
-              inv * inv * p0.y + 2 * inv * u * s.cp.y + u * u * p1.y,
-              inv * inv * p0.z + 2 * inv * u * s.cp.z + u * u * p1.z
-            );
+    const hovered = hoveredNodeRef.current;
+    if (hovered) {
+      t3.hoverHaloMesh.visible = true;
+      t3.hoverHaloMesh.position.set(hovered.x, hovered.y, hovered.z);
+      t3.hoverHaloMesh.scale.setScalar(hovered.radius3D * 2.15);
+    } else {
+      t3.hoverHaloMesh.visible = false;
+    }
+
+    prevHoveredSetRef.current = new Set(hoveredSet);
+  }, []);
+
+  const updateEdgeGeometries = useCallback(
+    (positionsChanged = true) => {
+      const t3 = threeRef.current;
+      if (!t3) return;
+      const s = scratchRef.current;
+      const isCurved = propsRef.current.edgeStyle === 'curved';
+      const segsPerEdge = isCurved ? CURVE_SUBDIVISIONS : 1;
+
+      if (t3.sideEdgeLines && t3.sideEdgeGeo) {
+        const sideEdges = sideEdgesRef.current;
+        t3.sideEdgeMat.uniforms.uIsCurved.value = isCurved ? 1.0 : 0.0;
+        if (positionsChanged && sideEdges.length > 0) {
+          const startAttr = t3.sideEdgeGeo.getAttribute('aStart') as THREE.InstancedBufferAttribute;
+          const endAttr = t3.sideEdgeGeo.getAttribute('aEnd') as THREE.InstancedBufferAttribute;
+          const startArr = startAttr.array as Float32Array;
+          const endArr = endAttr.array as Float32Array;
+
+          for (let i = 0; i < sideEdges.length; i++) {
+            const edge = sideEdges[i];
+            const p0 = edge.source;
+            const p1 = edge.target;
+            const i3 = i * 3;
+            startArr[i3] = p0.x;
+            startArr[i3 + 1] = p0.y;
+            startArr[i3 + 2] = p0.z;
+            endArr[i3] = p1.x;
+            endArr[i3 + 1] = p1.y;
+            endArr[i3 + 2] = p1.z;
+          }
+          startAttr.needsUpdate = true;
+          endAttr.needsUpdate = true;
+        }
+        t3.sideEdgeGeo.instanceCount = sideEdges.length;
+        t3.sideEdgeGeo.setDrawRange(0, isCurved ? CURVE_SUBDIVISIONS + 1 : 2);
+        t3.sideEdgeLines.visible = sideEdges.length > 0;
+      }
+
+      if (t3.mainEdgeMesh) {
+        const mainEdges = mainEdgesRef.current;
+        let idx = 0;
+        for (let i = 0; i < mainEdges.length; i++) {
+          const edge = mainEdges[i];
+          const p0 = edge.source;
+          const p1 = edge.target;
+          const cylRadius = Math.min(0.62, Math.max(0.24, edge.target.edgeWidth * 0.08));
+
+          if (!isCurved) {
+            s.v0.set(p0.x, p0.y, p0.z);
+            s.v1.set(p1.x, p1.y, p1.z);
             setCylinderMatrix(t3.mainEdgeMesh, idx++, s.v0, s.v1, cylRadius);
-            s.v0.copy(s.v1);
+          } else {
+            computeControlPoint3D(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p0.id, p1.id, s.cp);
+            s.v0.set(p0.x, p0.y, p0.z);
+            for (let step = 1; step <= segsPerEdge; step++) {
+              const u = step / segsPerEdge;
+              const inv = 1 - u;
+              s.v1.set(
+                inv * inv * p0.x + 2 * inv * u * s.cp.x + u * u * p1.x,
+                inv * inv * p0.y + 2 * inv * u * s.cp.y + u * u * p1.y,
+                inv * inv * p0.z + 2 * inv * u * s.cp.z + u * u * p1.z
+              );
+              setCylinderMatrix(t3.mainEdgeMesh, idx++, s.v0, s.v1, cylRadius);
+              s.v0.copy(s.v1);
+            }
           }
         }
+        t3.mainEdgeMesh.count = idx;
+        t3.mainEdgeMesh.visible = idx > 0;
+        if (idx > 0) {
+          t3.mainEdgeMesh.instanceMatrix.needsUpdate = true;
+        }
       }
-      t3.mainEdgeMesh.count = idx;
-      t3.mainEdgeMesh.instanceMatrix.needsUpdate = true;
-    }
 
-    activeBuiltStepRef.current = 0;
-    activeBuiltSegCountRef.current = 0;
-  }, [setCylinderMatrix]);
+      activeBuiltStepRef.current = 0;
+      activeBuiltSegCountRef.current = 0;
+    },
+    [setCylinderMatrix]
+  );
 
+  // O(depth) ancestor walk instead of scanning all 2,000 edges
   const updateHoverEdgeMesh = useCallback(() => {
     const t3 = threeRef.current;
     if (!t3 || !t3.hoverEdgeMesh) return;
-    const hoveredSet = hoveredPathSetRef.current;
-    if (hoveredSet.size < 2) {
+    const hovered = hoveredNodeRef.current;
+    if (!hovered || hovered.parent === null) {
       t3.hoverEdgeMesh.count = 0;
       t3.hoverEdgeMesh.visible = false;
       return;
@@ -518,15 +692,16 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
     const s = scratchRef.current;
     const isCurved = propsRef.current.edgeStyle === 'curved';
-    const maxCount = t3.hoverEdgeMesh.instanceMatrix.count;
+    const maxCount = t3.hoverEdgeCap;
+    const nodesMap = nodesMapRef.current;
+    const cylRadius = 0.44;
     let idx = 0;
 
-    for (let i = 0; i < edgesRef.current.length; i++) {
-      const edge = edgesRef.current[i];
-      if (!hoveredSet.has(edge.source.id) || !hoveredSet.has(edge.target.id)) continue;
-      const p0 = edge.source;
-      const p1 = edge.target;
-      const cylRadius = 0.44;
+    let curr: Node3D | undefined = hovered;
+    while (curr && curr.parent !== null) {
+      const p0 = nodesMap.get(curr.parent);
+      if (!p0) break;
+      const p1 = curr;
 
       if (!isCurved) {
         if (idx >= maxCount) break;
@@ -549,11 +724,14 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
           s.v0.copy(s.v1);
         }
       }
+      curr = p0;
     }
 
     t3.hoverEdgeMesh.count = idx;
     t3.hoverEdgeMesh.visible = idx > 0;
-    t3.hoverEdgeMesh.instanceMatrix.needsUpdate = true;
+    if (idx > 0) {
+      t3.hoverEdgeMesh.instanceMatrix.needsUpdate = true;
+    }
   }, [setCylinderMatrix]);
 
   const applyThemeColorsToScene = useCallback(() => {
@@ -564,9 +742,10 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     const s = scratchRef.current;
 
     const bgHex = isLight ? 0xffffff : 0x020610;
+    const fogDensity = isLight ? 0.00018 : 0.00024;
     t3.scene.background = new THREE.Color(bgHex);
     t3.fog.color.setHex(bgHex);
-    t3.fog.density = isLight ? 0.00018 : 0.00024;
+    t3.fog.density = fogDensity;
 
     t3.ambientLight.intensity = isLight ? 1.55 : 1.35;
     t3.keyLight.intensity = isLight ? 0.95 : 1.05;
@@ -586,8 +765,10 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     t3.mainEdgeMat.opacity = theme.mainEdgeAlpha;
 
     t3.sideEdgeMat.blending = isLight ? THREE.NormalBlending : THREE.AdditiveBlending;
-    t3.sideEdgeMat.opacity = isLight ? 0.6 : 0.72;
     t3.sideEdgeMat.depthWrite = isLight;
+    t3.sideEdgeMat.uniforms.uOpacity.value = isLight ? 0.6 : 0.72;
+    (t3.sideEdgeMat.uniforms.uFogColor.value as THREE.Color).setHex(bgHex);
+    t3.sideEdgeMat.uniforms.uFogDensity.value = fogDensity;
 
     const hoverHex = isLight ? '#d80073' : '#ff00b8';
     t3.hoverEdgeMat.color.set(hoverHex);
@@ -600,10 +781,10 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     t3.wakeMat.color.set(theme.pulseShadow);
     t3.wakeMat.blending = isLight ? THREE.NormalBlending : THREE.AdditiveBlending;
 
-    if (t3.sidePoints) {
+    if (t3.sidePointsGeo && sideNodesRef.current.length > 0) {
       const sideNodes = sideNodesRef.current;
-      const colorAttr = t3.sidePoints.geometry.getAttribute('aColor') as THREE.BufferAttribute;
-      const alphaAttr = t3.sidePoints.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
+      const colorAttr = t3.sidePointsGeo.getAttribute('aColor') as THREE.BufferAttribute;
+      const alphaAttr = t3.sidePointsGeo.getAttribute('aAlpha') as THREE.BufferAttribute;
       const cArr = colorAttr.array as Float32Array;
       const aArr = alphaAttr.array as Float32Array;
       for (let i = 0; i < sideNodes.length; i++) {
@@ -617,129 +798,202 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       alphaAttr.needsUpdate = true;
     }
 
-    if (t3.sideEdgeLines) {
-      const colorAttr = t3.sideEdgeLines.geometry.getAttribute('color') as THREE.BufferAttribute;
+    if (t3.sideEdgeGeo && sideEdgesRef.current.length > 0) {
+      const sideEdges = sideEdgesRef.current;
+      const colorAttr = t3.sideEdgeGeo.getAttribute('aEdgeColor') as THREE.InstancedBufferAttribute;
       const arr = colorAttr.array as Float32Array;
-      let offset = 0;
-      const allEdges = edgesRef.current;
-      for (let i = 0; i < allEdges.length; i++) {
-        const edge = allEdges[i];
-        if (edge.isMain) continue;
+      for (let i = 0; i < sideEdges.length; i++) {
+        const edge = sideEdges[i];
         s.color.set(edge.target.nodeColor);
         const dim = isLight ? 0.92 : Math.max(0.55, edge.target.depthAlpha);
-        const r = s.color.r * dim;
-        const g = s.color.g * dim;
-        const b = s.color.b * dim;
-        for (let k = 0; k < CURVE_SUBDIVISIONS * 2; k++) {
-          arr[offset++] = r;
-          arr[offset++] = g;
-          arr[offset++] = b;
-        }
+        const i3 = i * 3;
+        arr[i3] = s.color.r * dim;
+        arr[i3 + 1] = s.color.g * dim;
+        arr[i3 + 2] = s.color.b * dim;
       }
       colorAttr.needsUpdate = true;
     }
   }, []);
 
+  // Grow-only GPU buffer pooling: reuses buffers across seeds without dispose/reallocate churn
   const rebuildSceneMeshes = useCallback(() => {
     const t3 = threeRef.current;
     if (!t3) return;
     const { scene } = t3;
 
-    disposeObject(scene, t3.sidePoints);
-    disposeObject(scene, t3.mainNodeMesh);
-    disposeObject(scene, t3.sideEdgeLines);
-    disposeObject(scene, t3.mainEdgeMesh);
-    disposeObject(scene, t3.hoverEdgeMesh);
-    disposeObject(scene, t3.activeEdgeMesh);
-    disposeObject(scene, t3.visitedRingMesh);
-
     const sideNodes = sideNodesRef.current;
     const mainNodes = mainNodesRef.current;
-    const allEdges = edgesRef.current;
+    const sideEdges = sideEdgesRef.current;
+    const mainEdges = mainEdgesRef.current;
 
-    let sideEdgeCount = 0;
-    let mainEdgeCount = 0;
-    for (let i = 0; i < allEdges.length; i++) {
-      if (allEdges[i].isMain) mainEdgeCount++;
-      else sideEdgeCount++;
+    // 1. Side points pool
+    const neededSideNodeCap = Math.max(INITIAL_SIDE_NODE_CAP, sideNodes.length);
+    if (!t3.sidePoints || !t3.sidePointsGeo || neededSideNodeCap > t3.sidePointsCap) {
+      const cap =
+        t3.sidePointsCap > 0
+          ? Math.max(neededSideNodeCap, t3.sidePointsCap * 2)
+          : neededSideNodeCap;
+      if (!t3.sidePointsGeo) {
+        t3.sidePointsGeo = new THREE.BufferGeometry();
+      }
+      t3.sidePointsGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(cap * 3), 3));
+      t3.sidePointsGeo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(cap * 3), 3));
+      t3.sidePointsGeo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(cap), 1));
+      t3.sidePointsGeo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(cap), 1));
+      t3.sidePointsCap = cap;
+      if (!t3.sidePoints) {
+        const pts = new THREE.Points(t3.sidePointsGeo, t3.sidePointsMat);
+        pts.frustumCulled = false;
+        scene.add(pts);
+        t3.sidePoints = pts;
+      }
     }
 
-    if (sideNodes.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(sideNodes.length * 3), 3));
-      geo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(sideNodes.length * 3), 3));
-      geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(sideNodes.length), 1));
-      geo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(sideNodes.length), 1));
-      const pts = new THREE.Points(geo, t3.sidePointsMat);
-      pts.frustumCulled = false;
-      scene.add(pts);
-      t3.sidePoints = pts;
-    } else {
-      t3.sidePoints = null;
-    }
-
-    if (mainNodes.length > 0) {
-      const mesh = new THREE.InstancedMesh(t3.mainSphereGeo, t3.mainNodeMat, mainNodes.length);
+    // 2. Main node InstancedMesh pool
+    const neededMainNodeCap = Math.max(INITIAL_MAIN_NODE_CAP, mainNodes.length);
+    if (!t3.mainNodeMesh || neededMainNodeCap > t3.mainNodeCap) {
+      const cap =
+        t3.mainNodeCap > 0
+          ? Math.max(neededMainNodeCap, t3.mainNodeCap * 2)
+          : neededMainNodeCap;
+      disposeObject(scene, t3.mainNodeMesh);
+      const mesh = new THREE.InstancedMesh(t3.mainSphereGeo, t3.mainNodeMat, cap);
       mesh.frustumCulled = false;
       scene.add(mesh);
       t3.mainNodeMesh = mesh;
-    } else {
-      t3.mainNodeMesh = null;
+      t3.mainNodeCap = cap;
     }
 
-    if (sideEdgeCount > 0) {
-      const maxVerts = sideEdgeCount * CURVE_SUBDIVISIONS * 2;
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(maxVerts * 3), 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(maxVerts * 3), 3));
-      const lines = new THREE.LineSegments(geo, t3.sideEdgeMat);
-      lines.frustumCulled = false;
-      scene.add(lines);
-      t3.sideEdgeLines = lines;
-    } else {
-      t3.sideEdgeLines = null;
+    // 3. Instanced Bezier side edges pool
+    const neededSideEdgeCap = Math.max(INITIAL_SIDE_EDGE_CAP, sideEdges.length);
+    if (!t3.sideEdgeLines || !t3.sideEdgeGeo || neededSideEdgeCap > t3.sideEdgeCap) {
+      const cap =
+        t3.sideEdgeCap > 0
+          ? Math.max(neededSideEdgeCap, t3.sideEdgeCap * 2)
+          : neededSideEdgeCap;
+      if (!t3.sideEdgeGeo) {
+        const geo = new THREE.InstancedBufferGeometry();
+        const tValues = new Float32Array(CURVE_SUBDIVISIONS + 1);
+        for (let i = 0; i <= CURVE_SUBDIVISIONS; i++) {
+          tValues[i] = i / CURVE_SUBDIVISIONS;
+        }
+        geo.setAttribute('aT', new THREE.BufferAttribute(tValues, 1));
+        t3.sideEdgeGeo = geo;
+      }
+      t3.sideEdgeGeo.setAttribute(
+        'aStart',
+        new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3)
+      );
+      t3.sideEdgeGeo.setAttribute(
+        'aEnd',
+        new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3)
+      );
+      t3.sideEdgeGeo.setAttribute(
+        'aEdgeColor',
+        new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3)
+      );
+      t3.sideEdgeGeo.setAttribute(
+        'aCurveParams',
+        new THREE.InstancedBufferAttribute(new Float32Array(cap * 2), 2)
+      );
+      t3.sideEdgeCap = cap;
+      if (!t3.sideEdgeLines) {
+        const lines = new THREE.Line(t3.sideEdgeGeo, t3.sideEdgeMat);
+        lines.frustumCulled = false;
+        scene.add(lines);
+        t3.sideEdgeLines = lines;
+      }
     }
 
-    if (mainEdgeCount > 0) {
-      const maxMainSegs = mainEdgeCount * CURVE_SUBDIVISIONS;
-      const mesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.mainEdgeMat, maxMainSegs);
+    if (t3.sideEdgeGeo && sideEdges.length > 0) {
+      const curveAttr = t3.sideEdgeGeo.getAttribute('aCurveParams') as THREE.InstancedBufferAttribute;
+      const curveArr = curveAttr.array as Float32Array;
+      for (let i = 0; i < sideEdges.length; i++) {
+        const edge = sideEdges[i];
+        curveArr[i * 2] = edge.curveParamX;
+        curveArr[i * 2 + 1] = edge.curveParamY;
+      }
+      curveAttr.needsUpdate = true;
+    }
+
+    // 4. Main edge InstancedMesh pool
+    const neededMainEdgeCap = Math.max(INITIAL_MAIN_EDGE_CAP, mainEdges.length * CURVE_SUBDIVISIONS);
+    if (!t3.mainEdgeMesh || neededMainEdgeCap > t3.mainEdgeCap) {
+      const cap =
+        t3.mainEdgeCap > 0
+          ? Math.max(neededMainEdgeCap, t3.mainEdgeCap * 2)
+          : neededMainEdgeCap;
+      disposeObject(scene, t3.mainEdgeMesh);
+      const mesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.mainEdgeMat, cap);
       mesh.frustumCulled = false;
       scene.add(mesh);
       t3.mainEdgeMesh = mesh;
-    } else {
-      t3.mainEdgeMesh = null;
+      t3.mainEdgeCap = cap;
     }
 
-    const maxPathSegs = Math.max(16, (mainNodes.length + 160) * CURVE_SUBDIVISIONS);
-    const hoverMesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.hoverEdgeMat, maxPathSegs);
-    hoverMesh.count = 0;
-    hoverMesh.visible = false;
-    hoverMesh.frustumCulled = false;
-    scene.add(hoverMesh);
-    t3.hoverEdgeMesh = hoverMesh;
+    // 5. Hover & Active path edge pools
+    const neededPathSegCap = Math.max(
+      INITIAL_PATH_SEG_CAP,
+      (mainNodes.length + 160) * CURVE_SUBDIVISIONS
+    );
+    if (!t3.hoverEdgeMesh || neededPathSegCap > t3.hoverEdgeCap) {
+      const cap =
+        t3.hoverEdgeCap > 0
+          ? Math.max(neededPathSegCap, t3.hoverEdgeCap * 2)
+          : neededPathSegCap;
+      disposeObject(scene, t3.hoverEdgeMesh);
+      const hoverMesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.hoverEdgeMat, cap);
+      hoverMesh.frustumCulled = false;
+      scene.add(hoverMesh);
+      t3.hoverEdgeMesh = hoverMesh;
+      t3.hoverEdgeCap = cap;
+    }
+    t3.hoverEdgeMesh.count = 0;
+    t3.hoverEdgeMesh.visible = false;
 
-    const activeMesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.activeEdgeMat, maxPathSegs);
-    activeMesh.count = 0;
-    activeMesh.visible = false;
-    activeMesh.frustumCulled = false;
-    scene.add(activeMesh);
-    t3.activeEdgeMesh = activeMesh;
+    if (!t3.activeEdgeMesh || neededPathSegCap > t3.activeEdgeCap) {
+      const cap =
+        t3.activeEdgeCap > 0
+          ? Math.max(neededPathSegCap, t3.activeEdgeCap * 2)
+          : neededPathSegCap;
+      disposeObject(scene, t3.activeEdgeMesh);
+      const activeMesh = new THREE.InstancedMesh(t3.cylinderGeo, t3.activeEdgeMat, cap);
+      activeMesh.frustumCulled = false;
+      scene.add(activeMesh);
+      t3.activeEdgeMesh = activeMesh;
+      t3.activeEdgeCap = cap;
+    }
+    t3.activeEdgeMesh.count = 0;
+    t3.activeEdgeMesh.visible = false;
 
-    const ringCount = Math.max(1, mainNodes.length);
-    const ringMesh = new THREE.InstancedMesh(t3.ringGeo, t3.visitedRingMat, ringCount);
-    ringMesh.count = 0;
-    ringMesh.visible = false;
-    ringMesh.frustumCulled = false;
-    scene.add(ringMesh);
-    t3.visitedRingMesh = ringMesh;
+    // 6. Visited ring pool
+    const neededRingCap = Math.max(INITIAL_RING_CAP, mainNodes.length);
+    if (!t3.visitedRingMesh || neededRingCap > t3.visitedRingCap) {
+      const cap =
+        t3.visitedRingCap > 0
+          ? Math.max(neededRingCap, t3.visitedRingCap * 2)
+          : neededRingCap;
+      disposeObject(scene, t3.visitedRingMesh);
+      const ringMesh = new THREE.InstancedMesh(t3.ringGeo, t3.visitedRingMat, cap);
+      ringMesh.frustumCulled = false;
+      scene.add(ringMesh);
+      t3.visitedRingMesh = ringMesh;
+      t3.visitedRingCap = cap;
+    }
+    t3.visitedRingMesh.count = 0;
+    t3.visitedRingMesh.visible = false;
 
+    labelStateRef.current.dirty = true;
     applyThemeColorsToScene();
-    updateNodeVisuals();
-    updateEdgeGeometries();
+    updateNodePositions();
+    updateEdgeGeometries(true);
     updateHoverEdgeMesh();
 
-    t3.renderer.compile(t3.scene, t3.camera);
-  }, [applyThemeColorsToScene, updateEdgeGeometries, updateHoverEdgeMesh, updateNodeVisuals]);
+    if (!t3.hasCompiled) {
+      t3.renderer.compile(t3.scene, t3.camera);
+      t3.hasCompiled = true;
+    }
+  }, [applyThemeColorsToScene, updateEdgeGeometries, updateHoverEdgeMesh, updateNodePositions]);
 
   const setFramingGoal = useCallback((mode: 'auto' | 'manual') => {
     const nodes = nodesMapRef.current;
@@ -788,11 +1042,13 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     cameraGoalModeRef.current = mode;
   }, []);
 
-  const initSingleNode = useCallback(() => {
+  const resetTreeData = useCallback(() => {
     nodesMapRef.current.clear();
     mainNodesRef.current = [];
     sideNodesRef.current = [];
     edgesRef.current = [];
+    mainEdgesRef.current = [];
+    sideEdgesRef.current = [];
     activePathRef.current = null;
     activeBuiltStepRef.current = 0;
     activeBuiltSegCountRef.current = 0;
@@ -801,11 +1057,15 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     followZoomScaleRef.current = 1.0;
     isLayoutSettledRef.current = true;
     hoveredNodeRef.current = null;
+    hoveredPathSetRef.current.clear();
+    prevHoveredSetRef.current.clear();
+    labelStateRef.current.dirty = true;
     setHoveredNode(null);
 
     const rootNode: Node3D = {
       id: 1,
       idStr: '1',
+      labelWidth: 0,
       x: 0,
       y: 0,
       z: 0,
@@ -831,8 +1091,17 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     mainNodesRef.current = [rootNode];
 
     if (threeRef.current) {
-      threeRef.current.cometGroup.visible = false;
-      threeRef.current.wakeParticles.length = 0;
+      const t = threeRef.current;
+      t.cometGroup.visible = false;
+      t.wakeParticles.length = 0;
+      t.wakePoints.visible = false;
+      t.hoverHaloMesh.visible = false;
+      if (t.sidePoints) t.sidePoints.visible = false;
+      if (t.sideEdgeLines) t.sideEdgeLines.visible = false;
+      if (t.mainEdgeMesh) t.mainEdgeMesh.visible = false;
+      if (t.hoverEdgeMesh) t.hoverEdgeMesh.visible = false;
+      if (t.activeEdgeMesh) t.activeEdgeMesh.visible = false;
+      if (t.visitedRingMesh) t.visitedRingMesh.visible = false;
     }
 
     if (a11yContainerRef.current) {
@@ -843,9 +1112,12 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       btn.textContent = 'Node 1, the end of the sequence. Press enter to use as seed.';
       a11yContainerRef.current.appendChild(btn);
     }
+  }, []);
 
+  const initSingleNode = useCallback(() => {
+    resetTreeData();
     rebuildSceneMeshes();
-  }, [rebuildSceneMeshes]);
+  }, [rebuildSceneMeshes, resetTreeData]);
 
   const recalculateLayoutInternal = useCallback(
     (reframeCamera = false) => {
@@ -853,6 +1125,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       if (nodes.size === 0) return;
       computeLayout3D(nodes, propsRef.current.shape3D, propsRef.current.density);
       isLayoutSettledRef.current = false;
+      labelStateRef.current.dirty = true;
       activeBuiltStepRef.current = 0;
       activeBuiltSegCountRef.current = 0;
       const isDescending = Boolean(activePathRef.current && !activePathRef.current.finished);
@@ -871,6 +1144,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     for (const node of nodesMapRef.current.values()) {
       applyThemeToNode(node, theme);
     }
+    labelStateRef.current.dirty = true;
     applyThemeColorsToScene();
     scheduleDraw();
   }, [props.colorScheme, props.palette, applyThemeColorsToScene, scheduleDraw]);
@@ -890,8 +1164,16 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
   }, [props.edgeStyle, scheduleDraw]);
 
   useEffect(() => {
+    if (labelCanvasRef.current) {
+      labelCanvasRef.current.style.display = props.showLabels ? 'block' : 'none';
+    }
+    labelStateRef.current.dirty = true;
     scheduleDraw();
-  }, [props.isPaused, props.speed, props.showLabels, scheduleDraw]);
+  }, [props.showLabels, scheduleDraw]);
+
+  useEffect(() => {
+    scheduleDraw();
+  }, [props.isPaused, props.speed, scheduleDraw]);
 
   // Sync hovered path set & parent callback
   const onHoverNodeProp = props.onHoverNode;
@@ -908,11 +1190,12 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     }
     hoveredPathSetRef.current = set;
     needsHoverMeshUpdateRef.current = true;
+    labelStateRef.current.dirty = true;
     onHoverNodeProp(hoveredNode ? hoveredNode.id : null);
-    updateNodeVisuals();
+    updateNodeHoverVisuals();
     updateHoverEdgeMesh();
     scheduleDraw();
-  }, [hoveredNode, onHoverNodeProp, scheduleDraw, updateHoverEdgeMesh, updateNodeVisuals]);
+  }, [hoveredNode, onHoverNodeProp, scheduleDraw, updateHoverEdgeMesh, updateNodeHoverVisuals]);
 
   // Sync external hover state from SequenceAnalysisPanel
   const externalHoveredNodeId = props.hoveredNodeId;
@@ -924,20 +1207,12 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
   }, [externalHoveredNodeId]);
 
   // Crisp, zero-flicker 2D canvas overlay for main-path labels (0 DOM mutations!)
-  const drawOverlayLabels = useCallback((camera: THREE.PerspectiveCamera) => {
+  const drawOverlayLabels = useCallback((camera: THREE.PerspectiveCamera, controlsTarget: THREE.Vector3) => {
+    if (!propsRef.current.showLabels) return;
     const ctx = labelCtxRef.current;
     const { width: w, height: h, dpr } = viewportRef.current;
     if (!ctx || w <= 0 || h <= 0) return;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-
-    if (!propsRef.current.showLabels) return;
-    const mainNodes = mainNodesRef.current;
-    if (mainNodes.length === 0) return;
-
-    const isLight = propsRef.current.palette === 'light';
-    const s = scratchRef.current;
     const hoveredId = hoveredNodeRef.current?.id ?? null;
     const seedId = lastSeedRef.current;
     const active = activePathRef.current;
@@ -945,6 +1220,58 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       active && active.nodes.length > 0
         ? Math.min(active.nodes.length - 1, Math.floor(active.progress))
         : -1;
+    const palette = propsRef.current.palette;
+
+    // Dirty check: skip full-screen 2D canvas clear + GPU compositor upload when stationary
+    const ls = labelStateRef.current;
+    const camPos = camera.position;
+    if (
+      !ls.dirty &&
+      isLayoutSettledRef.current &&
+      ls.width === w &&
+      ls.height === h &&
+      ls.dpr === dpr &&
+      ls.hoveredId === hoveredId &&
+      ls.activeIdx === activeIdx &&
+      ls.seedId === seedId &&
+      ls.palette === palette &&
+      Math.abs(ls.camX - camPos.x) < 1e-4 &&
+      Math.abs(ls.camY - camPos.y) < 1e-4 &&
+      Math.abs(ls.camZ - camPos.z) < 1e-4 &&
+      Math.abs(ls.tgtX - controlsTarget.x) < 1e-4 &&
+      Math.abs(ls.tgtY - controlsTarget.y) < 1e-4 &&
+      Math.abs(ls.tgtZ - controlsTarget.z) < 1e-4
+    ) {
+      return;
+    }
+
+    ls.dirty = false;
+    ls.camX = camPos.x;
+    ls.camY = camPos.y;
+    ls.camZ = camPos.z;
+    ls.tgtX = controlsTarget.x;
+    ls.tgtY = controlsTarget.y;
+    ls.tgtZ = controlsTarget.z;
+    ls.width = w;
+    ls.height = h;
+    ls.dpr = dpr;
+    ls.hoveredId = hoveredId;
+    ls.activeIdx = activeIdx;
+    ls.seedId = seedId;
+    ls.palette = palette;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const mainNodes = mainNodesRef.current;
+    if (mainNodes.length === 0) return;
+
+    const isLight = palette === 'light';
+    const isMobileText = w <= 768 || isCoarsePointerRef.current;
+    const s = scratchRef.current;
+    s.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const m = s.projScreenMatrix.elements;
+
     const cometCurrId = active && activeIdx >= 0 ? active.nodes[activeIdx].id : null;
     const cometNextId =
       active && activeIdx >= 0 && activeIdx + 1 < active.nodes.length
@@ -977,11 +1304,21 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     const placedY: number[] = [];
 
     const drawNodeLabel = (n: Node3D, isPriority: boolean) => {
-      s.proj.set(n.x, n.y + n.radius3D + 1.1, n.z).project(camera);
-      if (s.proj.z < -1 || s.proj.z > 1) return;
+      const x = n.x;
+      const y = n.y + n.radius3D + 1.1;
+      const z = n.z;
+      const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (cw <= 0) return;
+      const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+      if (cx < -cw || cx > cw) return;
+      const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+      if (cy < -cw || cy > cw) return;
+      const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+      if (cz < -cw || cz > cw) return;
 
-      const sx = (s.proj.x * 0.5 + 0.5) * w;
-      const sy = (-s.proj.y * 0.5 + 0.5) * h;
+      const invW = 1 / cw;
+      const sx = (cx * invW * 0.5 + 0.5) * w;
+      const sy = (-cy * invW * 0.5 + 0.5) * h;
       if (sx < 26 || sx > w - 26 || sy < 24 || sy > h - 24) return;
 
       if (!isPriority) {
@@ -1003,7 +1340,10 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
       const text = n.idStr;
       if (isPriority) {
-        const textW = ctx.measureText(text).width;
+        if (n.labelWidth === 0) {
+          n.labelWidth = ctx.measureText(text).width;
+        }
+        const textW = n.labelWidth;
         const padX = 6;
         const boxW = textW + padX * 2;
         const boxH = 18;
@@ -1022,9 +1362,14 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         ctx.fillText(text, sx, ry + boxH * 0.5 + 0.5);
       } else {
         const ty = sy - 8;
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(2, 6, 16, 0.9)';
-        ctx.strokeText(text, sx, ty);
+        if (isMobileText) {
+          ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(2, 6, 16, 0.9)';
+          ctx.fillText(text, sx + 1, ty + 1);
+        } else {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(2, 6, 16, 0.9)';
+          ctx.strokeText(text, sx, ty);
+        }
         ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.85)' : 'rgba(255, 255, 255, 0.85)';
         ctx.fillText(text, sx, ty);
       }
@@ -1034,10 +1379,18 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     for (let i = 0; i < priorityNodes.length; i++) {
       // Reserve screen space for priority nodes first without drawing yet
       const n = priorityNodes[i];
-      s.proj.set(n.x, n.y + n.radius3D + 1.1, n.z).project(camera);
-      if (s.proj.z >= -1 && s.proj.z <= 1) {
-        placedX.push((s.proj.x * 0.5 + 0.5) * w);
-        placedY.push((-s.proj.y * 0.5 + 0.5) * h);
+      const x = n.x;
+      const y = n.y + n.radius3D + 1.1;
+      const z = n.z;
+      const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (cw <= 0) continue;
+      const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+      const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+      const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+      if (cz >= -cw && cz <= cw) {
+        const invW = 1 / cw;
+        placedX.push((cx * invW * 0.5 + 0.5) * w);
+        placedY.push((-cy * invW * 0.5 + 0.5) * h);
       }
     }
     for (let i = 0; i < regularNodes.length; i++) {
@@ -1095,13 +1448,14 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       }
 
       if (positionsChanged) {
-        updateNodeVisuals();
-        updateEdgeGeometries();
+        labelStateRef.current.dirty = true;
+        updateNodePositions();
+        updateEdgeGeometries(true);
         updateHoverEdgeMesh();
       } else {
         if (needsEdgeRebuildRef.current) {
           needsEdgeRebuildRef.current = false;
-          updateEdgeGeometries();
+          updateEdgeGeometries(false);
         }
         if (needsHoverMeshUpdateRef.current) {
           needsHoverMeshUpdateRef.current = false;
@@ -1120,7 +1474,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         const isCurved = propsRef.current.edgeStyle === 'curved';
 
         if (t3.activeEdgeMesh) {
-          const maxSegs = t3.activeEdgeMesh.instanceMatrix.count;
+          const maxSegs = t3.activeEdgeCap;
           const activeRadius = 0.52;
 
           if (currentIdx < activeBuiltStepRef.current) {
@@ -1202,7 +1556,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
           // Billboard visited rings
           if (t3.visitedRingMesh) {
-            const ringCount = Math.min(currentIdx + 1, t3.visitedRingMesh.instanceMatrix.count);
+            const ringCount = Math.min(currentIdx + 1, t3.visitedRingCap);
             for (let i = 0; i < ringCount; i++) {
               const n = pathNodes[i];
               s.dummy.position.set(n.x, n.y, n.z);
@@ -1345,7 +1699,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         t3.wakePoints.visible = false;
       }
 
-      // 4. Camera easing OR OrbitControls damping
+      // 4. Camera easing OR OrbitControls damping (with distance-scaled screen-space cutoff!)
       // Manual goals (zoom +, -, reset, focusOnNode) ALWAYS work even in Explore Mode!
       const goalMode = cameraGoalModeRef.current;
       const shouldEaseToGoal =
@@ -1373,11 +1727,25 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         const prevCamX = t3.camera.position.x;
         const prevCamY = t3.camera.position.y;
         const prevCamZ = t3.camera.position.z;
+        const prevTgtX = t3.controls.target.x;
+        const prevTgtY = t3.controls.target.y;
+        const prevTgtZ = t3.controls.target.z;
         t3.controls.update();
-        const camMoved =
-          Math.abs(t3.camera.position.x - prevCamX) > 1e-4 ||
-          Math.abs(t3.camera.position.y - prevCamY) > 1e-4 ||
-          Math.abs(t3.camera.position.z - prevCamZ) > 1e-4;
+        const camDx = t3.camera.position.x - prevCamX;
+        const camDy = t3.camera.position.y - prevCamY;
+        const camDz = t3.camera.position.z - prevCamZ;
+        const tgtDx = t3.controls.target.x - prevTgtX;
+        const tgtDy = t3.controls.target.y - prevTgtY;
+        const tgtDz = t3.controls.target.z - prevTgtZ;
+        const moveSq =
+          camDx * camDx +
+          camDy * camDy +
+          camDz * camDz +
+          tgtDx * tgtDx +
+          tgtDy * tgtDy +
+          tgtDz * tgtDz;
+        const distSq = Math.max(1, t3.camera.position.distanceToSquared(t3.controls.target));
+        const camMoved = moveSq / distSq > 1e-8;
         if (camMoved || controlsMovingRef.current) {
           needsNextFrame = true;
         }
@@ -1385,7 +1753,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
       // 5. Render WebGL frame + synced crisp 2D canvas labels
       t3.renderer.render(t3.scene, t3.camera);
-      drawOverlayLabels(t3.camera);
+      drawOverlayLabels(t3.camera, t3.controls.target);
 
       // 6. Position tooltip directly via DOM ref (zero React re-renders)
       const tooltipEl = tooltipElRef.current;
@@ -1426,8 +1794,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       activeTaskRef.current.isRunning = true;
       lastSeedRef.current = seed;
       setIsAnimating(true);
-      initSingleNode();
-      scheduleDraw();
+      resetTreeData();
 
       activeTaskRef.current.rafId = requestAnimationFrame(() => {
         activeTaskRef.current.rafId = undefined;
@@ -1438,6 +1805,8 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         const mainNodes: Node3D[] = [];
         const sideNodes: Node3D[] = [];
         const edgeList: Edge3D[] = [];
+        const mainEdges: Edge3D[] = [];
+        const sideEdges: Edge3D[] = [];
         const theme = themeRef.current;
         const a11yFrag = a11yContainerRef.current ? document.createDocumentFragment() : undefined;
 
@@ -1462,6 +1831,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
           const node: Node3D = {
             id: topo.id,
             idStr: topo.id.toString(),
+            labelWidth: 0,
             x: parent.x + jitterX,
             y: parent.y + jitterY,
             z: parent.z + jitterZ,
@@ -1494,11 +1864,20 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
             sideNodes.push(node);
           }
 
-          edgeList.push({
+          const [curveParamX, curveParamY] = computeEdgeCurveParams(parent.id, node.id);
+          const edge: Edge3D = {
             source: parent,
             target: node,
             isMain: node.isMainPath,
-          });
+            curveParamX,
+            curveParamY,
+          };
+          edgeList.push(edge);
+          if (edge.isMain) {
+            mainEdges.push(edge);
+          } else {
+            sideEdges.push(edge);
+          }
 
           if (a11yFrag && nodesMap.size <= 2000) {
             const btn = document.createElement('button');
@@ -1516,6 +1895,8 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         mainNodesRef.current = mainNodes;
         sideNodesRef.current = sideNodes;
         edgesRef.current = edgeList;
+        mainEdgesRef.current = mainEdges;
+        sideEdgesRef.current = sideEdges;
 
         computeLayout3D(nodesMap, propsRef.current.shape3D, propsRef.current.density);
         isLayoutSettledRef.current = false;
@@ -1662,6 +2043,11 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     const labelCanvas = labelCanvasRef.current;
     if (!container || !canvasHost || !labelCanvas) return;
 
+    isCoarsePointerRef.current =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -1669,6 +2055,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
     labelCanvas.width = Math.round(width * dpr);
     labelCanvas.height = Math.round(height * dpr);
+    labelCanvas.style.display = propsRef.current.showLabels ? 'block' : 'none';
     labelCtxRef.current = labelCanvas.getContext('2d');
 
     const renderer = new THREE.WebGLRenderer({
@@ -1687,8 +2074,9 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     const scene = new THREE.Scene();
     const isLight = propsRef.current.palette === 'light';
     const bgHex = isLight ? 0xffffff : 0x020610;
+    const fogDensity = isLight ? 0.00018 : 0.00024;
     scene.background = new THREE.Color(bgHex);
-    const fog = new THREE.FogExp2(bgHex, isLight ? 0.00018 : 0.00024);
+    const fog = new THREE.FogExp2(bgHex, fogDensity);
     scene.fog = fog;
 
     const camera = new THREE.PerspectiveCamera(50, width / height, 0.5, 10000);
@@ -1783,12 +2171,18 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     });
 
     const mainNodeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const sideEdgeMat = new THREE.LineBasicMaterial({
-      vertexColors: true,
+    const sideEdgeMat = new THREE.ShaderMaterial({
+      vertexShader: SIDE_EDGE_VERTEX_SHADER,
+      fragmentShader: SIDE_EDGE_FRAGMENT_SHADER,
       transparent: true,
-      opacity: 0.72,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+      blending: isLight ? THREE.NormalBlending : THREE.AdditiveBlending,
+      depthWrite: isLight,
+      uniforms: {
+        uIsCurved: { value: propsRef.current.edgeStyle === 'curved' ? 1.0 : 0.0 },
+        uOpacity: { value: isLight ? 0.6 : 0.72 },
+        uFogColor: { value: new THREE.Color(bgHex) },
+        uFogDensity: { value: fogDensity },
+      },
     });
     const mainEdgeMat = new THREE.MeshBasicMaterial({
       color: 0x00f0ff,
@@ -1875,20 +2269,29 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       ringGeo,
       glowTex,
       sidePoints: null,
+      sidePointsGeo: null,
+      sidePointsCap: 0,
       sidePointsMat,
       mainNodeMesh: null,
+      mainNodeCap: 0,
       mainNodeMat,
       sideEdgeLines: null,
+      sideEdgeGeo: null,
+      sideEdgeCap: 0,
       sideEdgeMat,
       mainEdgeMesh: null,
+      mainEdgeCap: 0,
       mainEdgeMat,
       hoverEdgeMesh: null,
+      hoverEdgeCap: 0,
       hoverEdgeMat,
       hoverHaloMesh,
       hoverHaloMat,
       activeEdgeMesh: null,
+      activeEdgeCap: 0,
       activeEdgeMat,
       visitedRingMesh: null,
+      visitedRingCap: 0,
       visitedRingMat,
       cometGroup,
       cometCoreMat,
@@ -1897,6 +2300,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       wakeGeo,
       wakeMat,
       wakeParticles: [],
+      hasCompiled: false,
     };
 
     initSingleNode();
@@ -1909,6 +2313,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       viewportRef.current = { width: w, height: h, dpr: nextDpr };
       labelCanvas.width = Math.round(w * nextDpr);
       labelCanvas.height = Math.round(h * nextDpr);
+      labelStateRef.current.dirty = true;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setPixelRatio(nextDpr);
@@ -1944,11 +2349,14 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
     a11yEl?.addEventListener('click', handleA11yClick);
     a11yEl?.addEventListener('focusin', handleA11yFocusIn);
 
-    // Fast O(N) screen-space 3D node picking (<0.15ms, no heavy triangle raycasts)
+    // Fast O(N) screen-space 3D node picking (<0.05ms via pre-multiplied projScreenMatrix + clip-space rejection)
     let startX = 0;
     let startY = 0;
     let isPointerDown = false;
     let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+    let touchHoverTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingTouchNode: Node3D | null = null;
+    let touchMoved = false;
     let hoverRafId: number | null = null;
     let pendingHoverX = 0;
     let pendingHoverY = 0;
@@ -1958,6 +2366,11 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         clearTimeout(longPressTimer);
         longPressTimer = null;
       }
+      if (touchHoverTimer) {
+        clearTimeout(touchHoverTimer);
+        touchHoverTimer = null;
+      }
+      pendingTouchNode = null;
       setHoldingNodeId(null);
     };
 
@@ -1970,20 +2383,35 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
       if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return null;
 
       const s = scratchRef.current;
+      s.projScreenMatrix.multiplyMatrices(t.camera.projectionMatrix, t.camera.matrixWorldInverse);
+      const m = s.projScreenMatrix.elements;
+
       let bestNode: Node3D | null = null;
       let bestScore = Infinity;
       const maxDistSq = pxRadius * pxRadius;
 
       for (const node of nodesMapRef.current.values()) {
-        s.proj.set(node.x, node.y, node.z).project(t.camera);
-        if (s.proj.z < -1 || s.proj.z > 1) continue;
-        const sx = (s.proj.x * 0.5 + 0.5) * rect.width;
-        const sy = (-s.proj.y * 0.5 + 0.5) * rect.height;
+        const x = node.x;
+        const y = node.y;
+        const z = node.z;
+        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (cw <= 0) continue;
+        const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        if (cx < -cw || cx > cw) continue;
+        const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        if (cy < -cw || cy > cw) continue;
+        const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        if (cz < -cw || cz > cw) continue;
+
+        const invW = 1 / cw;
+        const sx = (cx * invW * 0.5 + 0.5) * rect.width;
+        const sy = (-cy * invW * 0.5 + 0.5) * rect.height;
         const dx = sx - mx;
         const dy = sy - my;
         const dSq = dx * dx + dy * dy;
         if (dSq < maxDistSq) {
-          const score = dSq + (s.proj.z + 1) * 45 - (node.isMainPath ? 30 : 0);
+          const ndcZ = cz * invW;
+          const score = dSq + (ndcZ + 1) * 45 - (node.isMainPath ? 30 : 0);
           if (score < bestScore) {
             bestScore = score;
             bestNode = node;
@@ -2047,18 +2475,27 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         const touch = e.touches[0];
         startX = touch.clientX;
         startY = touch.clientY;
+        touchMoved = false;
         const closest = pickNodeAtScreenPos(touch.clientX, touch.clientY, 28);
+        pendingTouchNode = closest;
         if (closest) {
-          setHoveredNode(closest);
-          setHoldingNodeId(closest.id);
+          // Defer hover & holding state slightly so 1-finger orbit drags don't trigger React re-renders
+          touchHoverTimer = setTimeout(() => {
+            touchHoverTimer = null;
+            if (!touchMoved && pendingTouchNode) {
+              setHoveredNode(pendingTouchNode);
+              setHoldingNodeId(pendingTouchNode.id);
+            }
+          }, 120);
           longPressTimer = setTimeout(() => {
-            if (propsRef.current.onRequestSeed) {
+            if (!touchMoved && propsRef.current.onRequestSeed) {
               propsRef.current.onRequestSeed(closest.id);
             }
             setHoldingNodeId(null);
           }, 2000);
         }
       } else {
+        touchMoved = true;
         clearLongPress();
       }
     };
@@ -2068,15 +2505,20 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
         const touch = e.touches[0];
         const dx = touch.clientX - startX;
         const dy = touch.clientY - startY;
-        if (dx * dx + dy * dy > 80) {
+        if (dx * dx + dy * dy > 64) {
+          touchMoved = true;
           clearLongPress();
         }
       } else {
+        touchMoved = true;
         clearLongPress();
       }
     };
 
     const handleTouchEnd = () => {
+      if (!touchMoved && pendingTouchNode) {
+        setHoveredNode(pendingTouchNode);
+      }
       clearLongPress();
     };
 

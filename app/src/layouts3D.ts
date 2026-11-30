@@ -117,7 +117,7 @@ function computeCanopyLayout<T extends LayoutNode3D>(
       for (let j = 0; j < kids.length; j++) {
         sum += allocWeight.get(kids[j].id) || 1;
       }
-      allocWeight.set(n.id, Math.pow(sum, 0.92));
+      allocWeight.set(n.id, Math.pow(sum, 0.76));
     }
   }
 
@@ -126,6 +126,8 @@ function computeCanopyLayout<T extends LayoutNode3D>(
     thetaStart: number;
     thetaEnd: number;
     forkCount: number;
+    sideSteps: number;
+    forkOriginDepth: number;
   }
 
   const queue: Frame[] = [
@@ -134,22 +136,27 @@ function computeCanopyLayout<T extends LayoutNode3D>(
       thetaStart: 0,
       thetaEnd: Math.PI * 2,
       forkCount: 0,
+      sideSteps: 0,
+      forkOriginDepth: 0,
     },
   ];
 
   while (queue.length > 0) {
-    const { node, thetaStart, thetaEnd, forkCount } = queue.pop()!;
+    const { node, thetaStart, thetaEnd, forkCount, sideSteps, forkOriginDepth } = queue.pop()!;
     const theta = (thetaStart + thetaEnd) * 0.5;
     const effectiveDepth = Math.max(0, node.depth - stemDepth);
 
     let radius = 0;
     if (node.depth > stemDepth) {
-      // Gentle fountain-like flare: widens smoothly with depth and fork count
-      const forkBoost = 1 + Math.min(forkCount, 8) * 0.08;
-      radius = radialScale * Math.pow(effectiveDepth, 0.72) * forkBoost;
-      // Keep main path subtly elevated toward the inner core of the canopy
+      // Gentle fountain-like flare + outward lateral bough reach for lower side branches
+      const forkBoost = 1 + Math.min(forkCount, 8) * 0.085;
+      radius = radialScale * Math.pow(effectiveDepth, 0.68) * 1.08 * forkBoost;
       if (node.isMainPath) {
-        radius *= 0.72;
+        radius *= 0.7;
+      } else if (sideSteps > 0) {
+        const lowerFactor = 1 + Math.max(0, 1 - Math.max(0, forkOriginDepth - stemDepth) / 38) * 0.55;
+        const boughReach = radialScale * Math.pow(sideSteps, 0.72) * 0.58 * lowerFactor;
+        radius += boughReach;
       }
     } else if (node.depth > 0) {
       // Subtle organic curve along the initial stem
@@ -160,19 +167,25 @@ function computeCanopyLayout<T extends LayoutNode3D>(
     const twist = effectiveDepth * 0.025;
     const angle = theta + twist;
 
+    // Side boughs arch outward at a graceful angle rather than shooting straight up
+    const archDrop = sideSteps > 0 ? sideSteps * 0.2 : 0;
+
     node.targetX = Math.cos(angle) * radius;
-    node.targetY = node.depth * stepY;
+    node.targetY = Math.max(node.depth * 0.4, node.depth - archDrop) * stepY;
     node.targetZ = Math.sin(angle) * radius;
 
     const kids = childrenOf.get(node.id);
     if (!kids || kids.length === 0) continue;
 
     if (kids.length === 1) {
+      const kid = kids[0];
       queue.push({
-        node: kids[0],
+        node: kid,
         thetaStart,
         thetaEnd,
         forkCount,
+        sideSteps: kid.isMainPath ? 0 : sideSteps + 1,
+        forkOriginDepth: kid.isMainPath ? kid.depth : forkOriginDepth,
       });
     } else {
       let totalW = 0;
@@ -192,6 +205,8 @@ function computeCanopyLayout<T extends LayoutNode3D>(
           thetaStart: cursor,
           thetaEnd: cursor + share,
           forkCount: forkCount + 1,
+          sideSteps: kid.isMainPath ? 0 : sideSteps + 1,
+          forkOriginDepth: kid.isMainPath ? kid.depth : node.isMainPath ? node.depth : forkOriginDepth,
         });
         cursor += share;
       }
@@ -246,21 +261,23 @@ function computeCoralLayout<T extends LayoutNode3D>(
     for (let i = 0; i < kids.length; i++) {
       const child = kids[i];
       const isEvenChild = child.id === node.id * 2;
+      const isSideForkFromMain = node.isMainPath && !child.isMainPath;
+      const isLowerSideBranch = !child.isMainPath && child.depth < 38;
 
       let nextDir = dir;
       let nextRight = right;
 
       if (isEvenChild) {
-        // Gentle forward sweep + subtle helical twist
-        const pitch = 0.145;
-        const roll = 0.21;
+        // Gentle forward sweep + wider flare when a lower side branch forks off the trunk
+        const pitch = isSideForkFromMain ? 0.34 : isLowerSideBranch ? 0.19 : 0.145;
+        const roll = isSideForkFromMain ? 0.45 : 0.21;
         nextDir = rotateAroundAxis(nextDir, binormal, pitch);
         nextRight = rotateAroundAxis(nextRight, binormal, pitch);
         nextRight = rotateAroundAxis(nextRight, nextDir, roll);
       } else {
         // Sharper counter-bend + 3D dihedral yaw/roll flare
-        const pitch = -0.36;
-        const yaw = 0.28 * (child.depth % 2 === 0 ? 1 : -1);
+        const pitch = isLowerSideBranch ? -0.44 : -0.36;
+        const yaw = (isLowerSideBranch ? 0.34 : 0.28) * (child.depth % 2 === 0 ? 1 : -1);
         const roll = -0.52;
 
         nextDir = rotateAroundAxis(nextDir, binormal, pitch);
@@ -269,8 +286,8 @@ function computeCoralLayout<T extends LayoutNode3D>(
         nextRight = rotateAroundAxis(nextRight, nextDir, roll);
       }
 
-      // Gentle upward buoyancy keeps the reef growing gracefully skyward
-      const buoyancy = isEvenChild ? 0.018 : 0.012;
+      // Gentle upward buoyancy keeps the reef growing gracefully skyward (less vertical on lower side boughs)
+      const buoyancy = isLowerSideBranch ? 0.006 : isEvenChild ? 0.018 : 0.012;
       nextDir = normalize({
         x: nextDir.x,
         y: nextDir.y + buoyancy,

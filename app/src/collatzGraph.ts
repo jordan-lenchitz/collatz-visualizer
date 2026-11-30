@@ -105,8 +105,10 @@ export function generateCollatzTopology(seed: number, density: Density): Topolog
         : Math.min(2000, pathSeq.length * 40);
 
   const branchProb = density === 'low' ? 0.12 : density === 'medium' ? 0.28 : 0.45;
+  const lowerTrunkSteps = Math.max(14, Math.min(28, Math.floor(pathSeq.length * 0.35)));
+  const lowerGrowDepth = Math.max(26, Math.min(48, Math.floor(pathSeq.length * 0.45)));
 
-  // 1. Build main path
+  // 1. Build main path (boost branching along the lower trunk so the base isn't bare)
   for (let step = 1; step < pathSeq.length; step++) {
     const val = pathSeq[step];
     const prevVal = pathSeq[step - 1];
@@ -116,24 +118,31 @@ export function generateCollatzTopology(seed: number, density: Density): Topolog
     const c1 = node.id * 2;
     const c2 = (node.id - 1) / 3;
 
-    if (!nodeMap.has(c1) && Math.random() < branchProb) branchTips.push(node);
-    if (node.id > 4 && (node.id - 1) % 3 === 0 && !nodeMap.has(c2)) branchTips.push(node);
+    const effectiveProb =
+      step <= lowerTrunkSteps ? Math.min(0.88, branchProb + 0.38) : branchProb;
+    const canOdd = node.id > 4 && (node.id - 1) % 3 === 0 && !nodeMap.has(c2);
+    const canEven = !nodeMap.has(c1) && Math.random() < effectiveProb;
+
+    if (canOdd || canEven) {
+      branchTips.push(node);
+    }
   }
 
-  // 2. Sprout side branches
+  // 2. Sprout side branches (protect lower-depth boughs from being starved by upper-canopy tips)
   let panic = 0;
   while (branchTips.length > 0 && nodeMap.size < targetNodes && panic < 250) {
     const newTips: TopologyNode[] = [];
     for (let i = 0; i < branchTips.length; i++) {
       if (nodeMap.size > targetNodes) break;
       const tip = branchTips[i];
+      const isLowerTip = tip.depth <= lowerGrowDepth;
 
       const t1 = tip.id * 2;
       const t2 = (tip.id - 1) / 3;
 
       let pushed = false;
       if (!nodeMap.has(t1)) {
-        if (Math.random() < 0.78) {
+        if (Math.random() < (isLowerTip ? 0.9 : 0.78)) {
           newTips.push(pushNode(t1, tip, false));
           pushed = true;
         } else {
@@ -143,7 +152,7 @@ export function generateCollatzTopology(seed: number, density: Density): Topolog
       }
       if (tip.id > 4 && (tip.id - 1) % 3 === 0) {
         if (t2 % 2 !== 0 && t2 > 1 && !nodeMap.has(t2)) {
-          if (Math.random() < 0.88) {
+          if (Math.random() < (isLowerTip ? 0.94 : 0.88)) {
             newTips.push(pushNode(t2, tip, false));
           } else if (!pushed) {
             newTips.push(tip);
@@ -152,15 +161,32 @@ export function generateCollatzTopology(seed: number, density: Density): Topolog
       }
     }
     if (newTips.length > 150) {
-      for (let i = 0; i < 100; i++) {
-        const j = i + Math.floor(Math.random() * (newTips.length - i));
-        const tmp = newTips[i];
-        newTips[i] = newTips[j];
-        newTips[j] = tmp;
+      const lowerTips: TopologyNode[] = [];
+      const upperTips: TopologyNode[] = [];
+      for (let i = 0; i < newTips.length; i++) {
+        if (newTips[i].depth <= lowerGrowDepth) {
+          lowerTips.push(newTips[i]);
+        } else {
+          upperTips.push(newTips[i]);
+        }
       }
-      newTips.length = 100;
+      const shufflePick = (arr: TopologyNode[], limit: number) => {
+        const count = Math.min(arr.length, limit);
+        for (let i = 0; i < count; i++) {
+          const j = i + Math.floor(Math.random() * (arr.length - i));
+          const tmp = arr[i];
+          arr[i] = arr[j];
+          arr[j] = tmp;
+        }
+        arr.length = count;
+      };
+      // Reserve up to 42 slots for lower-tree boughs so they survive single-file doubling chains
+      shufflePick(lowerTips, 42);
+      shufflePick(upperTips, 100 - lowerTips.length);
+      branchTips = lowerTips.concat(upperTips);
+    } else {
+      branchTips = newTips;
     }
-    branchTips = newTips;
     panic++;
   }
 
