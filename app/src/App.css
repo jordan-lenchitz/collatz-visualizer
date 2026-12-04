@@ -1059,11 +1059,6 @@
 }
 
 .orbit-hint-3d {
-  position: absolute;
-  bottom: 132px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 5;
   pointer-events: none;
   font-size: 0.76rem;
   letter-spacing: 0.6px;
@@ -1075,6 +1070,7 @@
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   white-space: nowrap;
+  max-width: 90vw;
   animation: fadeIn 0.8s ease-out;
 }
 
@@ -1099,10 +1095,28 @@
   color: rgba(0, 0, 0, 0.55);
 }
 
+.controls-hint-3d {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  letter-spacing: 0.4px;
+  color: rgba(255, 255, 255, 0.55);
+  text-align: center;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.app-container.light .controls-hint-3d {
+  color: rgba(0, 0, 0, 0.55);
+  border-bottom-color: rgba(0, 0, 0, 0.1);
+}
+
 @media (max-width: 768px) {
   .orbit-hint-3d {
-    bottom: calc(118px + env(safe-area-inset-bottom, 0px));
     font-size: 0.68rem;
-    padding: 3px 10px;
+    line-height: 1.35;
+    padding: 4px 12px;
+    border-radius: 14px;
+    max-width: 100%;
+    text-align: center;
   }
 }

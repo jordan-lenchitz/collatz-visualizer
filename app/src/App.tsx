@@ -161,6 +161,17 @@ function App() {
   const [treeState, setTreeState] = useState<'IDLE' | 'BUILDING' | 'BUILT'>('IDLE');
   const [isExploreMode, setIsExploreMode] = useState(false);
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth <= 768);
+  const [hasInteracted3D, setHasInteracted3D] = useState(false);
+  const isTouchDevice = isMobile || (typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches);
+  const orbitHintContent = isTouchDevice ? (
+    <>
+      drag to orbit · pinch to zoom
+      <br />
+      two-finger drag to pan
+    </>
+  ) : (
+    'drag to orbit · scroll to zoom · right-drag to pan'
+  );
   
   const [speed, setSpeed] = useState(3);
   const [isPaused, setIsPaused] = useState(false);
@@ -186,6 +197,7 @@ function App() {
       setTreeState('IDLE');
       setIsExploreMode(false);
       setHoveredNodeId(null);
+      setHasInteracted3D(false);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -194,6 +206,10 @@ function App() {
   useEffect(() => {
     document.title = is3DMode ? 'Collatz Visualizer 3D' : 'Collatz Visualizer';
   }, [is3DMode]);
+
+  const handleInteract3D = useCallback(() => {
+    setHasInteracted3D(true);
+  }, []);
 
   useEffect(() => {
     paletteRef.current = palette;
@@ -347,6 +363,7 @@ function App() {
             onSelectNode={handleSelectNode}
             onRequestSeed={setPendingSeed}
             onPathComplete={handlePathComplete}
+            onInteract={handleInteract3D}
           />
         </Suspense>
       ) : (
@@ -398,6 +415,11 @@ function App() {
 
       {/* Bottom Main UI Controls & Presets */}
       <div className="bottom-dock">
+        {is3DMode && !hasInteracted3D && (
+          <div className="orbit-hint-3d" aria-hidden="true">
+            {orbitHintContent}
+          </div>
+        )}
         <div className="presets-bar" role="region" aria-label="Seed Presets">
           {!isMobile && <span className="presets-label">seeds:</span>}
           {PRESET_SEEDS.map(p => (
@@ -492,6 +514,12 @@ function App() {
         {showControls && (
           <div className="expanded-controls-grid">
             <div className="controls-overlay-mobile">
+              {is3DMode && hasInteracted3D && (
+                <div className="controls-hint-3d">
+                  {orbitHintContent}
+                </div>
+              )}
+
               <button onClick={() => {
                 if (isSequenceMode) setHoveredNodeId(null);
                 setIsSequenceMode(!isSequenceMode);

@@ -33,6 +33,7 @@ export interface CollatzTree3DProps {
   onSelectNode: (id: number) => void;
   onRequestSeed?: (id: number) => void;
   onPathComplete?: () => void;
+  onInteract?: () => void;
 }
 
 interface Node3D {
@@ -300,7 +301,6 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
   const [isAnimating, setIsAnimating] = useState(false);
   const [hoveredNode, setHoveredNode] = useState<Node3D | null>(null);
   const [holdingNodeId, setHoldingNodeId] = useState<number | null>(null);
-  const [hasInteracted, setHasInteracted] = useState(false);
 
   const hoveredNodeRef = useRef<Node3D | null>(null);
   const hoveredPathSetRef = useRef<Set<number>>(new Set());
@@ -2094,7 +2094,7 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
     const onControlsStart = () => {
       controlsMovingRef.current = true;
-      setHasInteracted(true);
+      propsRef.current.onInteract?.();
       if (activePathRef.current && !activePathRef.current.finished) {
         userMovedDuringFollowRef.current = true;
       }
@@ -2606,12 +2606,6 @@ const CollatzTree3D = forwardRef<CollatzTreeRef, CollatzTree3DProps>((props, ref
 
       <div ref={canvasHostRef} className="webgl-host" />
       <canvas ref={labelCanvasRef} className="labels-canvas-3d" aria-hidden="true" />
-
-      {!hasInteracted && (
-        <div className="orbit-hint-3d" aria-hidden="true">
-          drag to orbit · scroll to zoom · right-drag to pan
-        </div>
-      )}
 
       {isAnimating && (
         <div className="growing-indicator">
